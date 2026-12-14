@@ -1,7 +1,11 @@
 const { execFile } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+
+const CACHE_ROOT = path.join(os.tmpdir(), 'adb-finder-cache');
+const inFlightPulls = new Map();
 
 function findAdbPath() {
   const candidates = [
@@ -397,15 +401,52 @@ async function extractArchive(serial, remoteArchivePath, destDir) {
   return { ok: true, destDir: targetDir, output: (stdout || stderr || '').trim() };
 }
 
-async function pullToTemp(serial, remotePath) {
+function getCacheKey(remotePath, meta = {}) {
+  const clean = normalizeRemotePath(remotePath);
+  const raw = `${clean}|${meta.size ?? ''}|${meta.modified ?? ''}`;
+  return crypto.createHash('sha1').update(raw).digest('hex').slice(0, 16);
+}
+
+function getCachedFilePath(serial, remotePath, meta = {}) {
   const clean = normalizeRemotePath(remotePath);
   const safeSerial = serial.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const tempDir = path.join(os.tmpdir(), 'adb-finder-cache', safeSerial);
-  fs.mkdirSync(tempDir, { recursive: true });
-  const base = path.posix.basename(clean);
-  const localPath = path.join(tempDir, base);
-  await runAdb(['-s', serial, 'pull', clean, localPath], 300000);
-  return localPath;
+  const key = getCacheKey(clean, meta);
+  const base = path.posix.basename(clean) || 'file';
+  return path.join(CACHE_ROOT, safeSerial, 'files', key, base);
+}
+
+async function pullToTemp(serial, remotePath, meta = {}) {
+  const clean = normalizeRemotePath(remotePath);
+  const localPath = getCachedFilePath(serial, clean, meta);
+  const hasMeta = meta && (meta.size !== undefined || meta.modified !== undefined);
+
+  if (hasMeta && !meta.force && fs.existsSync(localPath)) {
+    try {
+      const stat = fs.statSync(localPath);
+      if (meta.size === undefined || stat.size === meta.size) {
+        return localPath;
+      }
+    } catch {
+      // fall through to re-pull
+    }
+  }
+
+  if (inFlightPulls.has(localPath)) {
+    return inFlightPulls.get(localPath);
+  }
+
+  const job = (async () => {
+    fs.mkdirSync(path.dirname(localPath), { recursive: true });
+    await runAdb(['-s', serial, 'pull', clean, localPath], 300000);
+    return localPath;
+  })();
+
+  inFlightPulls.set(localPath, job);
+  try {
+    return await job;
+  } finally {
+    inFlightPulls.delete(localPath);
+  }
 }
 
 async function enableWirelessFromUsb(serial, port = 5555) {
@@ -447,6 +488,9 @@ async function disconnectWireless(hostPort) {
 }
 
 module.exports = {
+  CACHE_ROOT,
+  getCacheKey,
+  getCachedFilePath,
   getAdbInfo,
   listDevices,
   listDir,

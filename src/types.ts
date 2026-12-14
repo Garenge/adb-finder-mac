@@ -38,12 +38,26 @@ export interface ApiResult<T> {
 }
 
 export interface QuickPreviewData {
-  kind: 'image' | 'text' | 'binary';
+  kind: 'image' | 'video' | 'text' | 'binary';
   localPath: string;
   size: number;
+  mediaUrl?: string;
+  posterUrl?: string;
+  mimeType?: string;
   dataUrl?: string;
   content?: string;
   truncated?: boolean;
+}
+
+export interface ThumbnailData {
+  mediaUrl: string | null;
+  cached?: boolean;
+  skipped?: 'unsupported' | 'too_large' | 'failed';
+}
+
+export interface FileMeta {
+  size?: number;
+  modified?: string;
 }
 
 export interface AdbApi {
@@ -61,7 +75,8 @@ export interface AdbApi {
   inspectArchive: (serial: string, remoteArchivePath: string) => Promise<ApiResult<{ ok: boolean; output: string }>>;
   extractArchive: (serial: string, remoteArchivePath: string, destDir: string) => Promise<ApiResult<{ ok: boolean; destDir: string; output: string }>>;
   openOnMac: (serial: string, remotePath: string) => Promise<ApiResult<{ localPath: string }>>;
-  quickPreview: (serial: string, remotePath: string) => Promise<ApiResult<QuickPreviewData>>;
+  quickPreview: (serial: string, remotePath: string, meta?: FileMeta) => Promise<ApiResult<QuickPreviewData>>;
+  getThumbnail: (serial: string, remotePath: string, meta?: FileMeta) => Promise<ApiResult<ThumbnailData>>;
   startDragOut: (serial: string, remotePath: string) => void;
   enableWirelessFromUsb: (serial: string, port?: number) => Promise<ApiResult<{ ok: boolean; address: string; output: string }>>;
   connectWireless: (hostPort: string) => Promise<ApiResult<{ ok: boolean; output: string }>>;

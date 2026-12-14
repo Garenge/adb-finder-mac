@@ -9,6 +9,7 @@ import {
   Check,
   CheckCircle2,
   CheckSquare,
+  ChevronLeft,
   ChevronRight,
   ClipboardPaste,
   Copy,
@@ -20,10 +21,13 @@ import {
   FileCode,
   FileImage,
   FileText,
+  Film,
   Folder,
   FolderInput,
   FolderPlus,
   HardDrive,
+  LayoutGrid,
+  LayoutList,
   Loader2,
   Pencil,
   RefreshCw,
@@ -38,6 +42,8 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import type { AdbDevice, FileEntry, QuickPreviewData } from './types';
+import { isImageEntry, isMediaEntry, isVideoEntry, setCachedThumbnail } from './media';
+import { CardMediaCover, ListMediaThumb } from './components/MediaCover';
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '-';
@@ -69,6 +75,7 @@ const SHORTCUTS = [
 ];
 
 type SortKey = 'name' | 'size' | 'modified';
+type ViewMode = 'list' | 'card';
 
 type ContextMenuState =
   | { kind: 'entry'; x: number; y: number; entry: FileEntry }
@@ -89,11 +96,19 @@ export default function App() {
 
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
+  const [refreshingDevices, setRefreshingDevices] = useState<boolean>(false);
   const [busyMessage, setBusyMessage] = useState<string>('');
   const [showHidden, setShowHidden] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [sortKey, setSortKey] = useState<SortKey>('name');
   const [sortAsc, setSortAsc] = useState<boolean>(true);
+  const [viewMode, setViewMode] = useState<ViewMode>(() => {
+    try {
+      return localStorage.getItem('adb-finder:viewMode') === 'card' ? 'card' : 'list';
+    } catch {
+      return 'list';
+    }
+  });
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [multiSelectMode, setMultiSelectMode] = useState<boolean>(false);
   const [anchorPath, setAnchorPath] = useState<string | null>(null);
@@ -123,6 +138,16 @@ export default function App() {
   const draggingOutRef = useRef<boolean>(false);
   const [dropTargetDir, setDropTargetDir] = useState<string | null>(null);
 
+  // Mouse marquee (rubber-band) selection in Card view
+  const fileListWrapRef = useRef<HTMLDivElement>(null);
+  const [marqueeBox, setMarqueeBox] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const suppressNextBlankClickRef = useRef<boolean>(false);
+
   // Context Menu
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const ctxMenuRef = useRef<HTMLDivElement>(null);
@@ -147,6 +172,8 @@ export default function App() {
   const [previewTarget, setPreviewTarget] = useState<FileEntry | null>(null);
   const [previewData, setPreviewData] = useState<QuickPreviewData | null>(null);
   const [previewLoading, setPreviewLoading] = useState<boolean>(false);
+  const [previewVideoError, setPreviewVideoError] = useState<boolean>(false);
+  const previewReqIdRef = useRef<number>(0);
 
   const [wirelessOpen, setWirelessOpen] = useState<boolean>(false);
   const [wirelessTab, setWirelessTab] = useState<'connect' | 'pair'>('connect');
@@ -169,19 +196,29 @@ export default function App() {
     [devices, selectedSerial]
   );
 
-  const refreshDevices = useCallback(async () => {
-    const res = await window.adbApi.listDevices();
-    if (!res.ok) {
-      pushToast('error', `获取设备失败：${res.error}`);
-      return;
+  const refreshDevices = useCallback(async (manual = false) => {
+    const startAt = Date.now();
+    if (manual) setRefreshingDevices(true);
+    try {
+      const res = await window.adbApi.listDevices();
+      if (!res.ok) {
+        pushToast('error', `获取设备失败：${res.error}`);
+        return;
+      }
+      const list = res.data || [];
+      setDevices(list);
+      setSelectedSerial((prev) => {
+        if (prev && list.some((d) => d.serial === prev && d.state === 'device')) return prev;
+        const firstReady = list.find((d) => d.state === 'device');
+        return firstReady ? firstReady.serial : list[0]?.serial || '';
+      });
+    } finally {
+      if (manual) {
+        const elapsed = Date.now() - startAt;
+        const remain = Math.max(0, 550 - elapsed);
+        window.setTimeout(() => setRefreshingDevices(false), remain);
+      }
     }
-    const list = res.data || [];
-    setDevices(list);
-    setSelectedSerial((prev) => {
-      if (prev && list.some((d) => d.serial === prev && d.state === 'device')) return prev;
-      const firstReady = list.find((d) => d.state === 'device');
-      return firstReady ? firstReady.serial : list[0]?.serial || '';
-    });
   }, [pushToast]);
 
   const loadDir = useCallback(
@@ -243,6 +280,15 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedSerial, showHidden]);
 
+  // Persist view mode
+  useEffect(() => {
+    try {
+      localStorage.setItem('adb-finder:viewMode', viewMode);
+    } catch {
+      // ignore storage errors
+    }
+  }, [viewMode]);
+
   const filteredEntries = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = q ? entries.filter((e) => e.name.toLowerCase().includes(q)) : [...entries];
@@ -261,12 +307,35 @@ export default function App() {
     return list;
   }, [entries, searchQuery, sortKey, sortAsc]);
 
+  const previewableEntries = useMemo(
+    () => filteredEntries.filter((e) => !e.isDir && !e.isArchive),
+    [filteredEntries]
+  );
+
+  const previewIndex = useMemo(() => {
+    if (!previewTarget) return -1;
+    return previewableEntries.findIndex((e) => e.path === previewTarget.path);
+  }, [previewTarget, previewableEntries]);
+
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const isInput =
         target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+
+      if (previewTarget && !isInput) {
+        if (e.key === 'ArrowLeft' && previewIndex > 0) {
+          e.preventDefault();
+          handleQuickPreview(previewableEntries[previewIndex - 1]);
+          return;
+        }
+        if (e.key === 'ArrowRight' && previewIndex >= 0 && previewIndex < previewableEntries.length - 1) {
+          e.preventDefault();
+          handleQuickPreview(previewableEntries[previewIndex + 1]);
+          return;
+        }
+      }
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'l') {
         e.preventDefault();
@@ -327,7 +396,7 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentPath, selectedSerial, currentDevice, showHidden, selectedPaths, entries, filteredEntries, clipboard, multiSelectMode]);
+  }, [currentPath, selectedSerial, currentDevice, showHidden, selectedPaths, entries, filteredEntries, clipboard, multiSelectMode, previewTarget, previewIndex, previewableEntries]);
 
   // Close context menu on click or window blur
   useEffect(() => {
@@ -619,7 +688,137 @@ export default function App() {
     loadDir(selectedSerial, currentPath, showHidden);
   };
 
+  const handleMarqueeMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || filteredEntries.length === 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('.file-card, .file-drag-handle, thead, button, input, .drop-overlay')) return;
+
+    const wrap = fileListWrapRef.current;
+    if (!wrap) return;
+    const initialRect = wrap.getBoundingClientRect();
+    // Ignore clicks on native scrollbar track
+    if (e.clientX >= initialRect.left + wrap.clientWidth || e.clientY >= initialRect.top + wrap.clientHeight) {
+      return;
+    }
+
+    const startX = e.clientX - initialRect.left + wrap.scrollLeft;
+    const startY = e.clientY - initialRect.top + wrap.scrollTop;
+    const additive = e.metaKey || e.ctrlKey || e.shiftKey;
+    const baseSelection = additive ? new Set(selectedPaths) : new Set<string>();
+
+    let lastClientX = e.clientX;
+    let lastClientY = e.clientY;
+    let active = false;
+    let rafId = 0;
+
+    const updateSelectionFromPointer = () => {
+      const rect = wrap.getBoundingClientRect();
+      const clampedX = Math.max(rect.left, Math.min(lastClientX, rect.left + wrap.clientWidth));
+      const clampedY = Math.max(rect.top, Math.min(lastClientY, rect.top + wrap.clientHeight));
+      const curX = clampedX - rect.left + wrap.scrollLeft;
+      const curY = clampedY - rect.top + wrap.scrollTop;
+
+      if (!active) {
+        if (Math.hypot(curX - startX, curY - startY) < 4) return;
+        active = true;
+      }
+
+      const left = Math.min(startX, curX);
+      const top = Math.min(startY, curY);
+      const width = Math.abs(curX - startX);
+      const height = Math.abs(curY - startY);
+      const right = left + width;
+      const bottom = top + height;
+
+      setMarqueeBox({ left, top, width, height });
+
+      const next = new Set(baseSelection);
+      const items = wrap.querySelectorAll<HTMLElement>(
+        '.file-card[data-entry-path], .file-row[data-entry-path]'
+      );
+      let lastHit: string | null = null;
+      items.forEach((el) => {
+        const cRect = el.getBoundingClientRect();
+        const cLeft = cRect.left - rect.left + wrap.scrollLeft;
+        const cTop = cRect.top - rect.top + wrap.scrollTop;
+        const cRight = cLeft + cRect.width;
+        const cBottom = cTop + cRect.height;
+        const intersects = !(cRight < left || cLeft > right || cBottom < top || cTop > bottom);
+        if (intersects) {
+          const p = el.dataset.entryPath;
+          if (p) {
+            next.add(p);
+            lastHit = p;
+          }
+        }
+      });
+
+      setSelectedPaths((prev) => {
+        if (prev.size === next.size) {
+          let same = true;
+          for (const p of prev) {
+            if (!next.has(p)) {
+              same = false;
+              break;
+            }
+          }
+          if (same) return prev;
+        }
+        return next;
+      });
+      if (lastHit) setAnchorPath(lastHit);
+    };
+
+    const autoScrollStep = () => {
+      const rect = wrap.getBoundingClientRect();
+      const edge = 36;
+      let dy = 0;
+      if (lastClientY < rect.top + edge) {
+        dy = -Math.ceil(((rect.top + edge - lastClientY) / edge) * 14);
+      } else if (lastClientY > rect.bottom - edge) {
+        dy = Math.ceil(((lastClientY - (rect.bottom - edge)) / edge) * 14);
+      }
+      if (dy !== 0) {
+        const prevScroll = wrap.scrollTop;
+        wrap.scrollTop += dy;
+        if (wrap.scrollTop !== prevScroll && active) {
+          updateSelectionFromPointer();
+        }
+      }
+      rafId = window.requestAnimationFrame(autoScrollStep);
+    };
+
+    const onMouseMove = (ev: MouseEvent) => {
+      lastClientX = ev.clientX;
+      lastClientY = ev.clientY;
+      updateSelectionFromPointer();
+      if (active && !rafId) {
+        rafId = window.requestAnimationFrame(autoScrollStep);
+      }
+    };
+
+    const onMouseUp = () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      setMarqueeBox(null);
+      if (active) {
+        suppressNextBlankClickRef.current = true;
+        window.setTimeout(() => {
+          suppressNextBlankClickRef.current = false;
+        }, 0);
+      }
+    };
+
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+  };
+
   const handleRowClick = (e: React.MouseEvent, entry: FileEntry, idx: number) => {
+    if (suppressNextBlankClickRef.current) return;
     if (e.shiftKey && anchorPath) {
       const anchorIdx = filteredEntries.findIndex((item) => item.path === anchorPath);
       if (anchorIdx !== -1) {
@@ -738,15 +937,24 @@ export default function App() {
 
   const handleQuickPreview = async (entry: FileEntry) => {
     if (!selectedSerial) return;
+    const reqId = ++previewReqIdRef.current;
     setPreviewTarget(entry);
     setPreviewData(null);
+    setPreviewVideoError(false);
     setPreviewLoading(true);
-    const res = await window.adbApi.quickPreview(selectedSerial, entry.path);
+    const res = await window.adbApi.quickPreview(selectedSerial, entry.path, {
+      size: entry.size,
+      modified: entry.modified,
+    });
+    if (previewReqIdRef.current !== reqId) return;
     setPreviewLoading(false);
     if (!res.ok || !res.data) {
       pushToast('error', `预览失败：${res.error}`);
       setPreviewTarget(null);
       return;
+    }
+    if (res.data.kind === 'video' && res.data.posterUrl) {
+      setCachedThumbnail(selectedSerial, entry, res.data.posterUrl);
     }
     setPreviewData(res.data);
   };
@@ -756,6 +964,8 @@ export default function App() {
       navigateTo(entry.path);
     } else if (entry.isArchive) {
       openExtractModal(entry);
+    } else if (isMediaEntry(entry)) {
+      handleQuickPreview(entry);
     } else {
       handleOpenOnMac(entry);
     }
@@ -909,8 +1119,14 @@ export default function App() {
   const renderFileIcon = (entry: FileEntry) => {
     if (entry.isDir) return <Folder size={16} color="#60a5fa" fill="rgba(96,165,250,0.22)" />;
     if (entry.isArchive) return <Archive size={16} color="#c084fc" />;
-    if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'].includes(entry.ext)) {
-      return <FileImage size={16} color="#34d399" />;
+    if (isImageEntry(entry) || isVideoEntry(entry)) {
+      return selectedSerial ? (
+        <ListMediaThumb serial={selectedSerial} entry={entry} />
+      ) : isVideoEntry(entry) ? (
+        <Film size={16} color="#f472b6" />
+      ) : (
+        <FileImage size={16} color="#34d399" />
+      );
     }
     if (['json', 'xml', 'js', 'ts', 'py', 'sh', 'java', 'kt', 'html', 'css', 'yaml', 'yml'].includes(entry.ext)) {
       return <FileCode size={16} color="#fbbf24" />;
@@ -938,8 +1154,12 @@ export default function App() {
               >
                 <Wifi size={13} />
               </button>
-              <button className="icon-btn" title="刷新设备" onClick={refreshDevices}>
-                <RefreshCw size={13} />
+              <button
+                className={`icon-btn ${refreshingDevices ? 'active' : ''}`}
+                title="刷新设备"
+                onClick={() => refreshDevices(true)}
+              >
+                <RefreshCw size={13} className={refreshingDevices ? 'spin' : ''} />
               </button>
             </div>
           </div>
@@ -1292,6 +1512,22 @@ export default function App() {
           )}
 
           <div className="action-bar-right">
+            <div className="view-toggle" role="group" aria-label="切换视图">
+              <button
+                className={`view-toggle-btn ${viewMode === 'list' ? 'active' : ''}`}
+                onClick={() => setViewMode('list')}
+                title="列表视图"
+              >
+                <LayoutList size={14} />
+              </button>
+              <button
+                className={`view-toggle-btn ${viewMode === 'card' ? 'active' : ''}`}
+                onClick={() => setViewMode('card')}
+                title="卡片视图"
+              >
+                <LayoutGrid size={14} />
+              </button>
+            </div>
             <button
               className={`icon-btn ${showHidden ? 'active' : ''}`}
               onClick={() => setShowHidden((v) => !v)}
@@ -1305,8 +1541,11 @@ export default function App() {
 
         {/* File List + Drop Zone */}
         <div
+          ref={fileListWrapRef}
           className="file-list-wrap"
+          onMouseDown={handleMarqueeMouseDown}
           onClick={(e) => {
+            if (suppressNextBlankClickRef.current) return;
             if (e.target === e.currentTarget) {
               setSelectedPaths(new Set());
               setAnchorPath(null);
@@ -1328,6 +1567,18 @@ export default function App() {
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
         >
+          {marqueeBox && (
+            <div
+              className="marquee-box"
+              style={{
+                left: marqueeBox.left,
+                top: marqueeBox.top,
+                width: marqueeBox.width,
+                height: marqueeBox.height,
+              }}
+            />
+          )}
+
           {isDragOver && (
             <div className="drop-overlay">
               <Upload size={36} color="#93c5fd" />
@@ -1355,6 +1606,157 @@ export default function App() {
               <Folder size={38} color="#6c727f" />
               <h3>{searchQuery ? '没有匹配的文件' : '此文件夹为空'}</h3>
               <p>你可以直接把 Mac 上的文件或文件夹拖到这里上传。</p>
+            </div>
+          ) : viewMode === 'card' ? (
+            <div
+              className="file-grid"
+              onClick={(e) => {
+                if (suppressNextBlankClickRef.current) return;
+                if (e.target === e.currentTarget) {
+                  setSelectedPaths(new Set());
+                  setAnchorPath(null);
+                }
+              }}
+            >
+              {filteredEntries.map((entry, idx) => {
+                const isSelected = selectedPaths.has(entry.path);
+                const isCut =
+                  clipboard?.mode === 'move' && clipboard.paths.includes(entry.path);
+                const isDragging = Boolean(internalDragPaths?.includes(entry.path));
+                const isDropTarget = entry.isDir && dropTargetDir === entry.path;
+                return (
+                  <div
+                    key={entry.path}
+                    data-entry-path={entry.path}
+                    className={`file-card ${isSelected ? 'selected' : ''} ${isCut ? 'cut' : ''} ${isDragging ? 'dragging' : ''} ${isDropTarget ? 'drop-target' : ''}`}
+                    draggable={Boolean(selectedSerial)}
+                    onDragStart={(e) => {
+                      if (!selectedSerial) return;
+                      if (e.altKey && !entry.isDir) {
+                        draggingOutRef.current = true;
+                        e.preventDefault();
+                        window.adbApi.startDragOut(selectedSerial, entry.path);
+                        setTimeout(() => {
+                          draggingOutRef.current = false;
+                        }, 1500);
+                        return;
+                      }
+                      const dragPaths = selectedPaths.has(entry.path)
+                        ? Array.from(selectedPaths)
+                        : [entry.path];
+                      internalDragPathsRef.current = dragPaths;
+                      setInternalDragPaths(dragPaths);
+                      e.dataTransfer.setData(INTERNAL_DRAG_MIME, JSON.stringify(dragPaths));
+                      e.dataTransfer.effectAllowed = 'move';
+                    }}
+                    onDragEnd={() => {
+                      clearInternalDrag();
+                    }}
+                    onDragOver={(e) => {
+                      if (!entry.isDir) return;
+                      const paths = internalDragPathsRef.current;
+                      if (!paths || !isValidMoveTarget(paths, entry.path)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.dataTransfer.dropEffect = 'move';
+                      setDropTargetDir(entry.path);
+                    }}
+                    onDragLeave={(e) => {
+                      if (!entry.isDir) return;
+                      if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                        setDropTargetDir((prev) => (prev === entry.path ? null : prev));
+                      }
+                    }}
+                    onDrop={(e) => {
+                      if (!entry.isDir) return;
+                      const paths = internalDragPathsRef.current;
+                      if (!paths || !isValidMoveTarget(paths, entry.path)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      handleInternalMoveDrop(entry.path);
+                    }}
+                    onClick={(e) => handleRowClick(e, entry, idx)}
+                    onDoubleClick={() => handleEntryDoubleClick(entry)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (!selectedPaths.has(entry.path)) {
+                        setSelectedPaths(new Set([entry.path]));
+                        setAnchorPath(entry.path);
+                      }
+                      setCtxMenu({ kind: 'entry', x: e.clientX, y: e.clientY, entry });
+                    }}
+                  >
+                    {multiSelectMode && (
+                      <div
+                        className="card-checkbox-wrap"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleRowCheckbox(entry.path);
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          className="row-checkbox"
+                          checked={isSelected}
+                          onChange={() => {}}
+                        />
+                      </div>
+                    )}
+
+                    {!multiSelectMode && (
+                      <div className="card-hover-actions">
+                        {!entry.isDir && (
+                          <button
+                            className="card-action-btn"
+                            title="快速预览 (Space)"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleQuickPreview(entry);
+                            }}
+                          >
+                            <Eye size={13} />
+                          </button>
+                        )}
+                        <button
+                          className="card-action-btn"
+                          title="下载到 Mac"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDownload([entry.path]);
+                          }}
+                        >
+                          <Download size={13} />
+                        </button>
+                      </div>
+                    )}
+
+                    <CardMediaCover serial={selectedSerial} entry={entry} />
+
+                    <div className="card-info">
+                      <div
+                        className={`card-name ${!multiSelectMode ? 'clickable' : ''}`}
+                        title={entry.path}
+                        onClick={(e) => {
+                          if (multiSelectMode || e.metaKey || e.ctrlKey || e.shiftKey) return;
+                          e.stopPropagation();
+                          handleEntryDoubleClick(entry);
+                        }}
+                      >
+                        {entry.name}
+                      </div>
+                      <div className="card-meta">
+                        <span>{entry.isDir ? '文件夹' : formatBytes(entry.size)}</span>
+                        {isDropTarget ? (
+                          <span className="badge usb">松开移动</span>
+                        ) : (
+                          <span>{entry.modified.split(' ')[0]}</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           ) : (
             <table className="file-table">
@@ -1393,31 +1795,8 @@ export default function App() {
                   return (
                     <tr
                       key={entry.path}
+                      data-entry-path={entry.path}
                       className={`file-row ${isSelected ? 'selected' : ''} ${isCut ? 'cut' : ''} ${isDragging ? 'dragging' : ''} ${isDropTarget ? 'drop-target' : ''}`}
-                      draggable={Boolean(selectedSerial)}
-                      onDragStart={(e) => {
-                        if (!selectedSerial) return;
-                        // Option + Drag on a file exports it to Mac Finder
-                        if (e.altKey && !entry.isDir) {
-                          draggingOutRef.current = true;
-                          e.preventDefault();
-                          window.adbApi.startDragOut(selectedSerial, entry.path);
-                          setTimeout(() => {
-                            draggingOutRef.current = false;
-                          }, 1500);
-                          return;
-                        }
-                        const dragPaths = selectedPaths.has(entry.path)
-                          ? Array.from(selectedPaths)
-                          : [entry.path];
-                        internalDragPathsRef.current = dragPaths;
-                        setInternalDragPaths(dragPaths);
-                        e.dataTransfer.setData(INTERNAL_DRAG_MIME, JSON.stringify(dragPaths));
-                        e.dataTransfer.effectAllowed = 'move';
-                      }}
-                      onDragEnd={() => {
-                        clearInternalDrag();
-                      }}
                       onDragOver={(e) => {
                         if (!entry.isDir) return;
                         const paths = internalDragPathsRef.current;
@@ -1471,20 +1850,48 @@ export default function App() {
                       )}
                       <td>
                         <div className="file-name-cell">
-                          {renderFileIcon(entry)}
-                          <span
-                            className={`file-name-text ${!multiSelectMode ? 'clickable' : ''}`}
-                            title={multiSelectMode ? entry.path : `单击打开：${entry.path}`}
-                            onClick={(e) => {
-                              if (multiSelectMode || e.metaKey || e.ctrlKey || e.shiftKey) {
+                          <div
+                            className="file-drag-handle"
+                            draggable={Boolean(selectedSerial)}
+                            onDragStart={(e) => {
+                              if (!selectedSerial) return;
+                              // Option + Drag on a file exports it to Mac Finder
+                              if (e.altKey && !entry.isDir) {
+                                draggingOutRef.current = true;
+                                e.preventDefault();
+                                window.adbApi.startDragOut(selectedSerial, entry.path);
+                                setTimeout(() => {
+                                  draggingOutRef.current = false;
+                                }, 1500);
                                 return;
                               }
-                              e.stopPropagation();
-                              handleEntryDoubleClick(entry);
+                              const dragPaths = selectedPaths.has(entry.path)
+                                ? Array.from(selectedPaths)
+                                : [entry.path];
+                              internalDragPathsRef.current = dragPaths;
+                              setInternalDragPaths(dragPaths);
+                              e.dataTransfer.setData(INTERNAL_DRAG_MIME, JSON.stringify(dragPaths));
+                              e.dataTransfer.effectAllowed = 'move';
+                            }}
+                            onDragEnd={() => {
+                              clearInternalDrag();
                             }}
                           >
-                            {entry.name}
-                          </span>
+                            {renderFileIcon(entry)}
+                            <span
+                              className={`file-name-text ${!multiSelectMode ? 'clickable' : ''}`}
+                              title={multiSelectMode ? entry.path : `单击打开：${entry.path}`}
+                              onClick={(e) => {
+                                if (multiSelectMode || e.metaKey || e.ctrlKey || e.shiftKey) {
+                                  return;
+                                }
+                                e.stopPropagation();
+                                handleEntryDoubleClick(entry);
+                              }}
+                            >
+                              {entry.name}
+                            </span>
+                          </div>
                           {entry.isArchive && <span className="badge archive">可解压</span>}
                           {isDropTarget && <span className="badge usb">松开移动到此</span>}
                         </div>
@@ -1677,6 +2084,37 @@ export default function App() {
               <CheckSquare size={14} /> 全选
               <span className="context-menu-shortcut">⌘A</span>
             </button>
+
+            <div className="context-menu-submenu-wrap">
+              <button className="context-menu-item" type="button">
+                {viewMode === 'card' ? <LayoutGrid size={14} /> : <LayoutList size={14} />} 查看方式
+                <span className="context-menu-shortcut">
+                  <ChevronRight size={13} />
+                </span>
+              </button>
+              <div className={`context-menu-submenu ${ctxMenuPos.flipSubmenu ? 'flip-left' : ''}`}>
+                <button
+                  className="context-menu-item"
+                  onClick={() => {
+                    setViewMode('list');
+                    setCtxMenu(null);
+                  }}
+                >
+                  <span className="context-menu-check">{viewMode === 'list' && <Check size={13} />}</span>
+                  列表视图
+                </button>
+                <button
+                  className="context-menu-item"
+                  onClick={() => {
+                    setViewMode('card');
+                    setCtxMenu(null);
+                  }}
+                >
+                  <span className="context-menu-check">{viewMode === 'card' && <Check size={13} />}</span>
+                  卡片视图
+                </button>
+              </div>
+            </div>
 
             <div className="context-menu-submenu-wrap">
               <button className="context-menu-item" type="button">
@@ -2264,10 +2702,40 @@ export default function App() {
       {/* Quick Preview Modal */}
       {previewTarget && (
         <div className="modal-backdrop" onClick={() => setPreviewTarget(null)}>
-          <div className="modal wide" onClick={(e) => e.stopPropagation()}>
+          <div className="modal preview-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <span className="modal-title">{previewTarget.name}</span>
-              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <div className="preview-header-left">
+                <span className="modal-title preview-title" title={previewTarget.path}>
+                  {previewTarget.name}
+                </span>
+                <span className="preview-meta">
+                  {formatBytes(previewTarget.size)} · {previewTarget.modified}
+                  {previewIndex >= 0 && previewableEntries.length > 1
+                    ? ` · ${previewIndex + 1} / ${previewableEntries.length}`
+                    : ''}
+                </span>
+              </div>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexShrink: 0 }}>
+                {previewIndex >= 0 && previewableEntries.length > 1 && (
+                  <div className="preview-nav-group">
+                    <button
+                      className="icon-btn"
+                      disabled={previewIndex <= 0}
+                      title="上一个 (←)"
+                      onClick={() => handleQuickPreview(previewableEntries[previewIndex - 1])}
+                    >
+                      <ChevronLeft size={15} />
+                    </button>
+                    <button
+                      className="icon-btn"
+                      disabled={previewIndex >= previewableEntries.length - 1}
+                      title="下一个 (→)"
+                      onClick={() => handleQuickPreview(previewableEntries[previewIndex + 1])}
+                    >
+                      <ChevronRight size={15} />
+                    </button>
+                  </div>
+                )}
                 <button
                   className="btn"
                   onClick={() => handleOpenOnMac(previewTarget)}
@@ -2279,17 +2747,50 @@ export default function App() {
                 </button>
               </div>
             </div>
-            <div className="modal-body">
+            <div className="modal-body preview-body">
               {previewLoading ? (
-                <div style={{ padding: 36, textAlign: 'center', color: 'var(--text-secondary)' }}>
-                  <Loader2 size={22} className="spin" />
-                  <div style={{ marginTop: 8 }}>正在从设备拉取预览...</div>
+                <div style={{ padding: 48, textAlign: 'center', color: 'var(--text-secondary)' }}>
+                  <Loader2 size={24} className="spin" />
+                  <div style={{ marginTop: 10 }}>
+                    {isVideoEntry(previewTarget)
+                      ? '正在从设备拉取视频并准备播放...'
+                      : '正在从设备拉取预览...'}
+                  </div>
                 </div>
-              ) : previewData?.kind === 'image' && previewData.dataUrl ? (
-                <img className="preview-image" src={previewData.dataUrl} alt={previewTarget.name} />
+              ) : previewData?.kind === 'image' && (previewData.mediaUrl || previewData.dataUrl) ? (
+                <img
+                  className="preview-image"
+                  src={previewData.mediaUrl || previewData.dataUrl}
+                  alt={previewTarget.name}
+                />
+              ) : previewData?.kind === 'video' && previewData.mediaUrl ? (
+                previewVideoError ? (
+                  <div style={{ padding: 32, textAlign: 'center', color: 'var(--text-secondary)' }}>
+                    <Film size={36} color="#f472b6" style={{ marginBottom: 10 }} />
+                    <p>当前视频编码（.{previewTarget.ext}）暂不支持内嵌播放器直接解码。</p>
+                    <button
+                      className="btn primary"
+                      style={{ marginTop: 14 }}
+                      onClick={() => handleOpenOnMac(previewTarget)}
+                    >
+                      <ExternalLink size={14} /> 用 Mac 默认播放器打开
+                    </button>
+                  </div>
+                ) : (
+                  <video
+                    key={previewData.mediaUrl}
+                    className="preview-video"
+                    src={previewData.mediaUrl}
+                    poster={previewData.posterUrl}
+                    controls
+                    autoPlay
+                    playsInline
+                    onError={() => setPreviewVideoError(true)}
+                  />
+                )
               ) : previewData?.kind === 'text' ? (
                 <>
-                  <div className="code-box" style={{ maxHeight: '55vh' }}>
+                  <div className="code-box" style={{ maxHeight: '62vh' }}>
                     {previewData.content}
                   </div>
                   {previewData.truncated && (

@@ -1,7 +1,306 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, nativeImage, protocol } = require('electron');
+const { execFile } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const { Readable } = require('stream');
 const adb = require('./adb.cjs');
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'adb-media',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      stream: true,
+      bypassCSP: true,
+    },
+  },
+]);
+
+const IMAGE_EXTS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.bmp',
+  '.svg',
+  '.avif',
+  '.ico',
+  '.heic',
+  '.heif',
+  '.tif',
+  '.tiff',
+]);
+
+const CONVERT_IMAGE_EXTS = new Set(['.heic', '.heif', '.tif', '.tiff']);
+
+const VIDEO_EXTS = new Set([
+  '.mp4',
+  '.mov',
+  '.m4v',
+  '.webm',
+  '.mkv',
+  '.avi',
+  '.3gp',
+  '.flv',
+  '.ts',
+  '.wmv',
+]);
+
+const MIME_MAP = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.svg': 'image/svg+xml',
+  '.avif': 'image/avif',
+  '.ico': 'image/x-icon',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.m4v': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
+  '.avi': 'video/x-msvideo',
+  '.3gp': 'video/3gpp',
+  '.flv': 'video/x-flv',
+  '.ts': 'video/mp2t',
+  '.wmv': 'video/x-ms-wmv',
+};
+
+function getMimeType(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  return MIME_MAP[ext] || 'application/octet-stream';
+}
+
+function toMediaUrl(filePath) {
+  return `adb-media://local?path=${encodeURIComponent(filePath)}`;
+}
+
+function findFfmpegPath() {
+  const candidates = ['/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg'];
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) return p;
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+const FFMPEG_BIN = findFfmpegPath();
+const inFlightThumbs = new Map();
+
+function execFileAsync(bin, args, timeout = 20000) {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, { timeout }, (err, stdout, stderr) => {
+      if (err) reject(new Error((stderr || stdout || err.message || 'Command failed').trim()));
+      else resolve({ stdout, stderr });
+    });
+  });
+}
+
+async function generateThumbnail(localPath, thumbPath, isVideo) {
+  if (fs.existsSync(thumbPath)) {
+    try {
+      if (fs.statSync(thumbPath).size > 0) return thumbPath;
+    } catch {
+      // continue
+    }
+  }
+
+  const ext = path.extname(localPath).toLowerCase();
+  if (!isVideo && ext === '.svg') {
+    return localPath;
+  }
+
+  fs.mkdirSync(path.dirname(thumbPath), { recursive: true });
+
+  // 1. Native QuickLook thumbnail on macOS (fast, handles JPG/PNG/WebP/HEIC/MP4/MOV/etc.)
+  try {
+    const img = await nativeImage.createThumbnailFromPath(localPath, { width: 360, height: 360 });
+    if (img && !img.isEmpty()) {
+      fs.writeFileSync(thumbPath, img.toJPEG(82));
+      return thumbPath;
+    }
+  } catch {
+    // fallback below
+  }
+
+  // 2. Fallback for videos via ffmpeg (handles MKV/WebM/AVI/FLV/3GP)
+  if (isVideo && FFMPEG_BIN) {
+    for (const ts of ['00:00:01', '00:00:00']) {
+      try {
+        await execFileAsync(FFMPEG_BIN, [
+          '-y',
+          '-ss',
+          ts,
+          '-i',
+          localPath,
+          '-frames:v',
+          '1',
+          '-vf',
+          'scale=360:360:force_original_aspect_ratio=decrease',
+          '-q:v',
+          '4',
+          thumbPath,
+        ]);
+        if (fs.existsSync(thumbPath) && fs.statSync(thumbPath).size > 0) {
+          return thumbPath;
+        }
+      } catch {
+        // try next timestamp
+      }
+    }
+  }
+
+  // 3. Fallback for images via nativeImage or macOS sips
+  if (!isVideo) {
+    try {
+      const img = nativeImage.createFromPath(localPath);
+      if (img && !img.isEmpty()) {
+        const size = img.getSize();
+        const maxEdge = Math.max(size.width, size.height);
+        const resized =
+          maxEdge > 360
+            ? size.width >= size.height
+              ? img.resize({ width: 360 })
+              : img.resize({ height: 360 })
+            : img;
+        fs.writeFileSync(thumbPath, resized.toJPEG(82));
+        return thumbPath;
+      }
+    } catch {
+      // try sips
+    }
+
+    if (process.platform === 'darwin' && fs.existsSync('/usr/bin/sips')) {
+      try {
+        await execFileAsync('/usr/bin/sips', [
+          '-s',
+          'format',
+          'jpeg',
+          '-Z',
+          '360',
+          localPath,
+          '--out',
+          thumbPath,
+        ]);
+        if (fs.existsSync(thumbPath) && fs.statSync(thumbPath).size > 0) {
+          return thumbPath;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return null;
+}
+
+async function ensureDisplayableImage(localPath, serial, cacheKey) {
+  const ext = path.extname(localPath).toLowerCase();
+  if (!CONVERT_IMAGE_EXTS.has(ext)) return localPath;
+  if (process.platform !== 'darwin' || !fs.existsSync('/usr/bin/sips')) return localPath;
+
+  const safeSerial = serial.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const convertedPath = path.join(adb.CACHE_ROOT, safeSerial, 'previews', `${cacheKey}.jpg`);
+  if (fs.existsSync(convertedPath)) {
+    try {
+      if (fs.statSync(convertedPath).size > 0) return convertedPath;
+    } catch {
+      // regenerate
+    }
+  }
+  fs.mkdirSync(path.dirname(convertedPath), { recursive: true });
+  try {
+    await execFileAsync('/usr/bin/sips', [
+      '-s',
+      'format',
+      'jpeg',
+      '-Z',
+      '2048',
+      localPath,
+      '--out',
+      convertedPath,
+    ]);
+    if (fs.existsSync(convertedPath) && fs.statSync(convertedPath).size > 0) {
+      return convertedPath;
+    }
+  } catch {
+    // fallback to original
+  }
+  return localPath;
+}
+
+function registerMediaProtocol() {
+  protocol.handle('adb-media', (request) => {
+    try {
+      const url = new URL(request.url);
+      const filePath = url.searchParams.get('path');
+      if (!filePath) return new Response('Missing path', { status: 400 });
+
+      const resolved = path.resolve(filePath);
+      const cacheRoot = path.resolve(adb.CACHE_ROOT);
+      if (!resolved.startsWith(cacheRoot + path.sep)) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      if (!fs.existsSync(resolved)) {
+        return new Response('Not found', { status: 404 });
+      }
+
+      const stat = fs.statSync(resolved);
+      const fileSize = stat.size;
+      const contentType = getMimeType(resolved);
+      const rangeHeader = request.headers.get('range');
+
+      if (rangeHeader) {
+        const match = /bytes=(\d*)-(\d*)/.exec(rangeHeader);
+        if (match) {
+          let start = match[1] ? parseInt(match[1], 10) : 0;
+          let end = match[2] ? parseInt(match[2], 10) : fileSize - 1;
+          if (Number.isNaN(start) || start < 0) start = 0;
+          if (Number.isNaN(end) || end >= fileSize) end = fileSize - 1;
+          if (start > end || start >= fileSize) {
+            return new Response(null, {
+              status: 416,
+              headers: { 'Content-Range': `bytes */${fileSize}` },
+            });
+          }
+          const chunkSize = end - start + 1;
+          const nodeStream = fs.createReadStream(resolved, { start, end });
+          return new Response(Readable.toWeb(nodeStream), {
+            status: 206,
+            headers: {
+              'Content-Type': contentType,
+              'Content-Length': String(chunkSize),
+              'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+              'Accept-Ranges': 'bytes',
+              'Cache-Control': 'private, max-age=3600',
+            },
+          });
+        }
+      }
+
+      const nodeStream = fs.createReadStream(resolved);
+      return new Response(Readable.toWeb(nodeStream), {
+        status: 200,
+        headers: {
+          'Content-Type': contentType,
+          'Content-Length': String(fileSize),
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'private, max-age=3600',
+        },
+      });
+    } catch (err) {
+      return new Response(String(err?.message || err), { status: 500 });
+    }
+  });
+}
 
 let mainWindow = null;
 
@@ -32,6 +331,7 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  registerMediaProtocol();
   if (process.platform === 'darwin' && !app.isPackaged && app.dock) {
     const devIconPath = path.join(__dirname, '..', 'build', 'icon.png');
     if (fs.existsSync(devIconPath)) {
@@ -118,12 +418,62 @@ handle('adb:openOnMac', async ({ serial, remotePath }) => {
   return { localPath };
 });
 
-handle('adb:quickPreview', async ({ serial, remotePath }) => {
-  const localPath = await adb.pullToTemp(serial, remotePath);
+handle('adb:getThumbnail', async ({ serial, remotePath, size, modified }) => {
+  const ext = path.posix.extname(remotePath).toLowerCase();
+  const isImage = IMAGE_EXTS.has(ext);
+  const isVideo = VIDEO_EXTS.has(ext);
+  if (!isImage && !isVideo) {
+    return { mediaUrl: null, skipped: 'unsupported' };
+  }
+
+  const safeSerial = serial.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const cacheKey = adb.getCacheKey(remotePath, { size, modified });
+  const thumbPath = path.join(adb.CACHE_ROOT, safeSerial, 'thumbs', `${cacheKey}.jpg`);
+
+  if (fs.existsSync(thumbPath)) {
+    try {
+      if (fs.statSync(thumbPath).size > 0) {
+        return { mediaUrl: toMediaUrl(thumbPath), cached: true };
+      }
+    } catch {
+      // regenerate
+    }
+  }
+
+  const cachedFile = adb.getCachedFilePath(serial, remotePath, { size, modified });
+  const alreadyPulled = fs.existsSync(cachedFile);
+  const maxAutoSize = isVideo ? 100 * 1024 * 1024 : 40 * 1024 * 1024;
+  if (!alreadyPulled && typeof size === 'number' && size > maxAutoSize) {
+    return { mediaUrl: null, skipped: 'too_large' };
+  }
+
+  const flightKey = `${safeSerial}:${cacheKey}`;
+  if (inFlightThumbs.has(flightKey)) {
+    return inFlightThumbs.get(flightKey);
+  }
+
+  const job = (async () => {
+    const localPath = await adb.pullToTemp(serial, remotePath, { size, modified });
+    const generated = await generateThumbnail(localPath, thumbPath, isVideo);
+    if (!generated) {
+      return { mediaUrl: null, skipped: 'failed' };
+    }
+    return { mediaUrl: toMediaUrl(generated), cached: false };
+  })();
+
+  inFlightThumbs.set(flightKey, job);
+  try {
+    return await job;
+  } finally {
+    inFlightThumbs.delete(flightKey);
+  }
+});
+
+handle('adb:quickPreview', async ({ serial, remotePath, size, modified }) => {
+  const localPath = await adb.pullToTemp(serial, remotePath, { size, modified });
   const stat = fs.statSync(localPath);
   const ext = path.extname(localPath).toLowerCase();
 
-  const imageExts = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg']);
   const textExts = new Set([
     '.txt',
     '.md',
@@ -149,22 +499,35 @@ handle('adb:quickPreview', async ({ serial, remotePath }) => {
     '.css',
   ]);
 
-  if (imageExts.has(ext) && stat.size <= 15 * 1024 * 1024) {
-    const mimeMap = {
-      '.png': 'image/png',
-      '.jpg': 'image/jpeg',
-      '.jpeg': 'image/jpeg',
-      '.gif': 'image/gif',
-      '.webp': 'image/webp',
-      '.bmp': 'image/bmp',
-      '.svg': 'image/svg+xml',
-    };
-    const b64 = fs.readFileSync(localPath).toString('base64');
+  if (IMAGE_EXTS.has(ext)) {
+    const cacheKey = adb.getCacheKey(remotePath, { size, modified });
+    const displayPath = await ensureDisplayableImage(localPath, serial, cacheKey);
     return {
       kind: 'image',
       localPath,
       size: stat.size,
-      dataUrl: `data:${mimeMap[ext] || 'image/png'};base64,${b64}`,
+      mediaUrl: toMediaUrl(displayPath),
+    };
+  }
+
+  if (VIDEO_EXTS.has(ext)) {
+    const safeSerial = serial.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const cacheKey = adb.getCacheKey(remotePath, { size, modified });
+    const thumbPath = path.join(adb.CACHE_ROOT, safeSerial, 'thumbs', `${cacheKey}.jpg`);
+    let posterUrl;
+    try {
+      const generated = await generateThumbnail(localPath, thumbPath, true);
+      if (generated) posterUrl = toMediaUrl(generated);
+    } catch {
+      // optional poster
+    }
+    return {
+      kind: 'video',
+      localPath,
+      size: stat.size,
+      mediaUrl: toMediaUrl(localPath),
+      posterUrl,
+      mimeType: getMimeType(localPath),
     };
   }
 

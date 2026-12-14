@@ -24,8 +24,10 @@ contextBridge.exposeInMainWorld('adbApi', {
   extractArchive: (serial, remoteArchivePath, destDir) =>
     ipcRenderer.invoke('adb:extractArchive', { serial, remoteArchivePath, destDir }),
   openOnMac: (serial, remotePath) => ipcRenderer.invoke('adb:openOnMac', { serial, remotePath }),
-  quickPreview: (serial, remotePath) =>
-    ipcRenderer.invoke('adb:quickPreview', { serial, remotePath }),
+  quickPreview: (serial, remotePath, meta) =>
+    ipcRenderer.invoke('adb:quickPreview', { serial, remotePath, ...(meta || {}) }),
+  getThumbnail: (serial, remotePath, meta) =>
+    ipcRenderer.invoke('adb:getThumbnail', { serial, remotePath, ...(meta || {}) }),
   startDragOut: (serial, remotePath) =>
     ipcRenderer.send('adb:startDragOut', { serial, remotePath }),
   enableWirelessFromUsb: (serial, port) =>
