@@ -34,6 +34,8 @@ import {
   Scissors,
   Search,
   Smartphone,
+  Star,
+  StarOff,
   Trash2,
   Upload,
   Wifi,
@@ -65,6 +67,26 @@ function stripArchiveExt(name: string): string {
   return name.replace(/\.(tar\.gz|tar\.bz2|tar\.xz|tgz|zip|tar)$/i, '');
 }
 
+function normalizeDirPath(p: string): string {
+  const trimmed = p.trim();
+  if (!trimmed || trimmed === '/') return '/';
+  return trimmed.replace(/\/+$/, '') || '/';
+}
+
+function getDefaultDirLabel(dirPath: string): string {
+  const norm = normalizeDirPath(dirPath);
+  if (norm === '/') return '根目录 (/)';
+  const parts = norm.split('/').filter(Boolean);
+  return parts[parts.length - 1] || norm;
+}
+
+const FAVORITE_DIRS_STORAGE_KEY = 'adb-finder:favoriteDirs';
+
+interface FavoriteDir {
+  path: string;
+  label: string;
+}
+
 const SHORTCUTS = [
   { label: '内部存储', path: '/sdcard', icon: HardDrive },
   { label: '下载 (Download)', path: '/sdcard/Download', icon: Download },
@@ -74,12 +96,15 @@ const SHORTCUTS = [
   { label: '根目录 (/)', path: '/', icon: Folder },
 ];
 
+const BUILTIN_SHORTCUT_PATHS = new Set(SHORTCUTS.map((s) => normalizeDirPath(s.path)));
+
 type SortKey = 'name' | 'size' | 'modified';
 type ViewMode = 'list' | 'card';
 
 type ContextMenuState =
   | { kind: 'entry'; x: number; y: number; entry: FileEntry }
-  | { kind: 'blank'; x: number; y: number };
+  | { kind: 'blank'; x: number; y: number }
+  | { kind: 'favorite'; x: number; y: number; favorite: FavoriteDir };
 
 interface ToastItem {
   id: number;
@@ -109,6 +134,32 @@ export default function App() {
       return 'list';
     }
   });
+  const [favoriteDirs, setFavoriteDirs] = useState<FavoriteDir[]>(() => {
+    try {
+      const raw = localStorage.getItem(FAVORITE_DIRS_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      const seen = new Set<string>();
+      const valid: FavoriteDir[] = [];
+      for (const item of parsed) {
+        if (!item || typeof item.path !== 'string') continue;
+        const norm = normalizeDirPath(item.path);
+        if (BUILTIN_SHORTCUT_PATHS.has(norm) || seen.has(norm)) continue;
+        seen.add(norm);
+        const label =
+          typeof item.label === 'string' && item.label.trim()
+            ? item.label.trim()
+            : getDefaultDirLabel(norm);
+        valid.push({ path: norm, label });
+      }
+      return valid;
+    } catch {
+      return [];
+    }
+  });
+  const [renameFavTarget, setRenameFavTarget] = useState<FavoriteDir | null>(null);
+  const [renameFavLabel, setRenameFavLabel] = useState<string>('');
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [multiSelectMode, setMultiSelectMode] = useState<boolean>(false);
   const [anchorPath, setAnchorPath] = useState<string | null>(null);
@@ -289,6 +340,83 @@ export default function App() {
     }
   }, [viewMode]);
 
+  // Persist favorite directories
+  useEffect(() => {
+    try {
+      localStorage.setItem(FAVORITE_DIRS_STORAGE_KEY, JSON.stringify(favoriteDirs));
+    } catch {
+      // ignore storage errors
+    }
+  }, [favoriteDirs]);
+
+  const isBuiltinShortcut = useCallback(
+    (dirPath: string) => BUILTIN_SHORTCUT_PATHS.has(normalizeDirPath(dirPath)),
+    []
+  );
+
+  const isFavoriteDir = useCallback(
+    (dirPath: string) => {
+      const norm = normalizeDirPath(dirPath);
+      return favoriteDirs.some((f) => f.path === norm);
+    },
+    [favoriteDirs]
+  );
+
+  const addFavoriteDir = useCallback(
+    (dirPath: string, customLabel?: string) => {
+      const norm = normalizeDirPath(dirPath);
+      if (BUILTIN_SHORTCUT_PATHS.has(norm)) {
+        pushToast('info', '该目录已是默认常用目录');
+        return;
+      }
+      const label = (customLabel || getDefaultDirLabel(norm)).trim() || norm;
+      setFavoriteDirs((prev) => {
+        if (prev.some((f) => f.path === norm)) return prev;
+        return [...prev, { path: norm, label }];
+      });
+      pushToast('success', `已收藏到常用目录：「${label}」`);
+    },
+    [pushToast]
+  );
+
+  const removeFavoriteDir = useCallback(
+    (dirPath: string) => {
+      const norm = normalizeDirPath(dirPath);
+      const existing = favoriteDirs.find((f) => f.path === norm);
+      if (!existing) return;
+      setFavoriteDirs((prev) => prev.filter((f) => f.path !== norm));
+      pushToast('info', `已从常用目录移除：「${existing.label}」`);
+    },
+    [favoriteDirs, pushToast]
+  );
+
+  const toggleFavoriteDir = useCallback(
+    (dirPath: string, customLabel?: string) => {
+      const norm = normalizeDirPath(dirPath);
+      if (BUILTIN_SHORTCUT_PATHS.has(norm)) {
+        pushToast('info', '该目录已是默认常用目录');
+        return;
+      }
+      if (favoriteDirs.some((f) => f.path === norm)) {
+        removeFavoriteDir(norm);
+      } else {
+        addFavoriteDir(norm, customLabel);
+      }
+    },
+    [favoriteDirs, addFavoriteDir, removeFavoriteDir, pushToast]
+  );
+
+  const handleRenameFavorite = () => {
+    if (!renameFavTarget) return;
+    const label = renameFavLabel.trim();
+    if (!label) return;
+    setFavoriteDirs((prev) =>
+      prev.map((f) => (f.path === renameFavTarget.path ? { ...f, label } : f))
+    );
+    setRenameFavTarget(null);
+    pushToast('success', `已将常用目录标签修改为「${label}」`);
+  };
+
   const filteredEntries = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = q ? entries.filter((e) => e.name.toLowerCase().includes(q)) : [...entries];
@@ -379,6 +507,7 @@ export default function App() {
         setEditingPath(false);
         setPreviewTarget(null);
         setTransferModal(null);
+        setRenameFavTarget(null);
         if (multiSelectMode) {
           setMultiSelectMode(false);
           setSelectedPaths(new Set());
@@ -512,6 +641,27 @@ export default function App() {
       return;
     }
     setRenameTarget(null);
+    if (renameTarget.isDir) {
+      const oldNorm = normalizeDirPath(renameTarget.path);
+      const newNorm = normalizeDirPath(newPath);
+      setFavoriteDirs((prev) =>
+        prev.map((f) => {
+          if (f.path === oldNorm) {
+            return {
+              path: newNorm,
+              label: f.label === renameTarget.name ? name : f.label,
+            };
+          }
+          if (f.path.startsWith(`${oldNorm}/`)) {
+            return {
+              ...f,
+              path: `${newNorm}${f.path.slice(oldNorm.length)}`,
+            };
+          }
+          return f;
+        })
+      );
+    }
     pushToast('success', `已重命名为 ${name}`);
     loadDir(selectedSerial, currentPath, showHidden);
   };
@@ -1143,6 +1293,7 @@ export default function App() {
       <aside className="sidebar">
         <div className="sidebar-drag-bar">ADB Finder</div>
 
+        <div className="sidebar-scroll">
         <div className="sidebar-section">
           <div className="sidebar-section-header">
             <span>设备 ({devices.length})</span>
@@ -1246,15 +1397,19 @@ export default function App() {
         <div className="sidebar-section">
           <div className="sidebar-section-header">
             <span>常用目录</span>
+            {favoriteDirs.length > 0 && (
+              <span className="sidebar-section-count">{favoriteDirs.length} 收藏</span>
+            )}
           </div>
           {SHORTCUTS.map((item) => {
             const Icon = item.icon;
-            const active = currentPath === item.path;
+            const active = normalizeDirPath(currentPath) === normalizeDirPath(item.path);
             const isDropTarget = dropTargetDir === item.path;
             return (
               <div
                 key={item.path}
                 className={`shortcut-item ${active ? 'active' : ''} ${isDropTarget ? 'drop-target' : ''}`}
+                title={item.path}
                 onClick={() => navigateTo(item.path)}
                 onDragOver={(e) => {
                   const paths = internalDragPathsRef.current;
@@ -1277,10 +1432,63 @@ export default function App() {
                 }}
               >
                 <Icon size={15} />
-                <span>{item.label}</span>
+                <span className="shortcut-label">{item.label}</span>
               </div>
             );
           })}
+
+          {favoriteDirs.length > 0 && <div className="sidebar-divider" />}
+
+          {favoriteDirs.map((fav) => {
+            const active = normalizeDirPath(currentPath) === fav.path;
+            const isDropTarget = dropTargetDir === fav.path;
+            return (
+              <div
+                key={fav.path}
+                className={`shortcut-item favorite ${active ? 'active' : ''} ${isDropTarget ? 'drop-target' : ''}`}
+                title={fav.path}
+                onClick={() => navigateTo(fav.path)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setCtxMenu({ kind: 'favorite', x: e.clientX, y: e.clientY, favorite: fav });
+                }}
+                onDragOver={(e) => {
+                  const paths = internalDragPathsRef.current;
+                  if (!paths || !isValidMoveTarget(paths, fav.path)) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  setDropTargetDir(fav.path);
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                    setDropTargetDir((prev) => (prev === fav.path ? null : prev));
+                  }
+                }}
+                onDrop={(e) => {
+                  const paths = internalDragPathsRef.current;
+                  if (!paths || !isValidMoveTarget(paths, fav.path)) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  handleInternalMoveDrop(fav.path);
+                }}
+              >
+                <Star size={14} color="#fbbf24" fill="rgba(251, 191, 36, 0.28)" style={{ flexShrink: 0 }} />
+                <span className="shortcut-label">{fav.label}</span>
+                <button
+                  className="shortcut-remove-btn"
+                  title="从常用目录移除"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    removeFavoriteDir(fav.path);
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
         </div>
 
         <div className="sidebar-footer">
@@ -1395,6 +1603,24 @@ export default function App() {
                 })}
               </div>
             )}
+            {!editingPath && selectedSerial && currentDevice?.state === 'device' && !isBuiltinShortcut(currentPath) && (() => {
+              const favorited = isFavoriteDir(currentPath);
+              return (
+                <button
+                  className={`path-star-btn ${favorited ? 'favorited' : ''}`}
+                  title={favorited ? '取消收藏当前目录' : '收藏当前目录到左侧常用目录'}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleFavoriteDir(currentPath);
+                  }}
+                >
+                  <Star
+                    size={13}
+                    fill={favorited ? '#fbbf24' : 'none'}
+                  />
+                </button>
+              );
+            })()}
           </div>
 
           {/* Search */}
@@ -2192,6 +2418,31 @@ export default function App() {
 
             <div className="context-menu-sep" />
 
+            {isBuiltinShortcut(currentPath) ? (
+              <button className="context-menu-item" disabled>
+                <Star size={14} /> 当前目录已在常用目录
+              </button>
+            ) : isFavoriteDir(currentPath) ? (
+              <button
+                className="context-menu-item"
+                onClick={() => {
+                  removeFavoriteDir(currentPath);
+                  setCtxMenu(null);
+                }}
+              >
+                <StarOff size={14} /> 取消收藏当前目录
+              </button>
+            ) : (
+              <button
+                className="context-menu-item"
+                onClick={() => {
+                  addFavoriteDir(currentPath);
+                  setCtxMenu(null);
+                }}
+              >
+                <Star size={14} color="#fbbf24" /> 收藏当前目录到常用
+              </button>
+            )}
             <button
               className="context-menu-item"
               disabled={!canGoUp}
@@ -2232,15 +2483,42 @@ export default function App() {
             {!isMulti && (
               <>
                 {ctxMenu.entry.isDir ? (
-                  <button
-                    className="context-menu-item"
-                    onClick={() => {
-                      navigateTo(ctxMenu.entry.path);
-                      setCtxMenu(null);
-                    }}
-                  >
-                    <Folder size={14} /> 打开文件夹
-                  </button>
+                  <>
+                    <button
+                      className="context-menu-item"
+                      onClick={() => {
+                        navigateTo(ctxMenu.entry.path);
+                        setCtxMenu(null);
+                      }}
+                    >
+                      <Folder size={14} /> 打开文件夹
+                    </button>
+                    {isBuiltinShortcut(ctxMenu.entry.path) ? (
+                      <button className="context-menu-item" disabled>
+                        <Star size={14} /> 已在常用目录
+                      </button>
+                    ) : isFavoriteDir(ctxMenu.entry.path) ? (
+                      <button
+                        className="context-menu-item"
+                        onClick={() => {
+                          removeFavoriteDir(ctxMenu.entry.path);
+                          setCtxMenu(null);
+                        }}
+                      >
+                        <StarOff size={14} /> 从常用目录移除
+                      </button>
+                    ) : (
+                      <button
+                        className="context-menu-item"
+                        onClick={() => {
+                          addFavoriteDir(ctxMenu.entry.path, ctxMenu.entry.name);
+                          setCtxMenu(null);
+                        }}
+                      >
+                        <Star size={14} color="#fbbf24" /> 收藏到常用目录
+                      </button>
+                    )}
+                  </>
                 ) : (
                   <>
                     {ctxMenu.entry.isArchive && (
@@ -2374,6 +2652,56 @@ export default function App() {
         );
       })()}
 
+      {ctxMenu && ctxMenu.kind === 'favorite' && (
+        <div
+          ref={ctxMenuRef}
+          className="context-menu"
+          style={{ top: ctxMenuPos.top, left: ctxMenuPos.left }}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <button
+            className="context-menu-item"
+            onClick={() => {
+              navigateTo(ctxMenu.favorite.path);
+              setCtxMenu(null);
+            }}
+          >
+            <Folder size={14} /> 打开目录
+          </button>
+          <button
+            className="context-menu-item"
+            onClick={() => {
+              setRenameFavTarget(ctxMenu.favorite);
+              setRenameFavLabel(ctxMenu.favorite.label);
+              setCtxMenu(null);
+            }}
+          >
+            <Pencil size={14} /> 重命名标签...
+          </button>
+          <button
+            className="context-menu-item"
+            onClick={() => {
+              navigator.clipboard?.writeText(ctxMenu.favorite.path);
+              pushToast('info', `已复制路径：${ctxMenu.favorite.path}`);
+              setCtxMenu(null);
+            }}
+          >
+            <Copy size={14} /> 复制路径
+          </button>
+          <div className="context-menu-sep" />
+          <button
+            className="context-menu-item danger"
+            onClick={() => {
+              removeFavoriteDir(ctxMenu.favorite.path);
+              setCtxMenu(null);
+            }}
+          >
+            <StarOff size={14} /> 从常用目录移除
+          </button>
+        </div>
+      )}
+
       {/* Transfer (Move / Copy To) Modal - Interactive Folder Picker */}
       {transferModal && (
         <div className="modal-backdrop" onClick={() => setTransferModal(null)}>
@@ -2400,6 +2728,20 @@ export default function App() {
                     >
                       <Icon size={12} />
                       <span>{item.label.replace(/\s*\(.*\)/, '')}</span>
+                    </button>
+                  );
+                })}
+                {favoriteDirs.map((fav) => {
+                  const active = normalizeDirPath(pickerPath) === fav.path && !pickerSelectedDir;
+                  return (
+                    <button
+                      key={fav.path}
+                      className={`picker-chip ${active ? 'active' : ''}`}
+                      title={fav.path}
+                      onClick={() => loadPickerDir(fav.path)}
+                    >
+                      <Star size={12} color="#fbbf24" fill="rgba(251, 191, 36, 0.28)" />
+                      <span>{fav.label}</span>
                     </button>
                   );
                 })}
@@ -2602,6 +2944,45 @@ export default function App() {
               </button>
               <button className="btn primary" onClick={handleMkdir}>
                 创建
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Rename Favorite Label Modal */}
+      {renameFavTarget && (
+        <div className="modal-backdrop" onClick={() => setRenameFavTarget(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <span className="modal-title">重命名常用目录标签</span>
+              <button className="icon-btn" onClick={() => setRenameFavTarget(null)}>
+                <X size={15} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <div>
+                <label className="field-label">目标路径：{renameFavTarget.path}</label>
+                <input
+                  autoFocus
+                  className="text-input"
+                  value={renameFavLabel}
+                  onChange={(e) => setRenameFavLabel(e.target.value)}
+                  placeholder="输入显示名称"
+                  onKeyDown={(e) => e.key === 'Enter' && handleRenameFavorite()}
+                />
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button className="btn" onClick={() => setRenameFavTarget(null)}>
+                取消
+              </button>
+              <button
+                className="btn primary"
+                disabled={!renameFavLabel.trim()}
+                onClick={handleRenameFavorite}
+              >
+                确定
               </button>
             </div>
           </div>

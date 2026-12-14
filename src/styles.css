@@ -74,8 +74,28 @@ body,
   letter-spacing: 0.3px;
 }
 
+.sidebar-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
 .sidebar-section {
   padding: 10px 12px;
+}
+
+.sidebar-section-count {
+  font-size: 10.5px;
+  font-weight: 500;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--text-muted);
+}
+
+.sidebar-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 6px 8px;
 }
 
 .sidebar-section-header {
@@ -260,6 +280,44 @@ body,
   cursor: pointer;
   transition: background 0.12s, color 0.12s;
   font-size: 13px;
+  min-width: 0;
+}
+
+.shortcut-item > svg {
+  flex-shrink: 0;
+}
+
+.shortcut-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shortcut-remove-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0;
+  flex-shrink: 0;
+  transition: opacity 0.12s, background 0.12s, color 0.12s;
+}
+
+.shortcut-item:hover .shortcut-remove-btn {
+  opacity: 1;
+}
+
+.shortcut-remove-btn:hover {
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
 }
 
 .shortcut-item:hover {
@@ -376,6 +434,31 @@ body,
 .crumb-sep {
   color: var(--text-muted);
   font-size: 11px;
+}
+
+.path-star-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  margin-left: 4px;
+  transition: background 0.12s, color 0.12s;
+}
+
+.path-star-btn:hover {
+  background: var(--bg-hover);
+  color: #fbbf24;
+}
+
+.path-star-btn.favorited {
+  color: #fbbf24;
 }
 
 .search-box {
