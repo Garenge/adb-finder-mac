@@ -1140,7 +1140,7 @@ export default function App() {
                   const isDropTarget = dropTargetDir === b.path;
                   return (
                     <React.Fragment key={b.path}>
-                      {i > 0 && <span className="crumb-sep">/</span>}
+                      {i > 1 && <span className="crumb-sep">/</span>}
                       <button
                         className={`crumb ${i === breadcrumbs.length - 1 ? 'current' : ''} ${isDropTarget ? 'drop-target' : ''}`}
                         onClick={(e) => {
@@ -1980,7 +1980,7 @@ export default function App() {
                 <div className="picker-breadcrumbs">
                   {pickerBreadcrumbs.map((b, i) => (
                     <React.Fragment key={b.path}>
-                      {i > 0 && <span className="crumb-sep">/</span>}
+                      {i > 1 && <span className="crumb-sep">/</span>}
                       <button
                         className={`crumb ${i === pickerBreadcrumbs.length - 1 ? 'current' : ''}`}
                         onClick={() => loadPickerDir(b.path)}
